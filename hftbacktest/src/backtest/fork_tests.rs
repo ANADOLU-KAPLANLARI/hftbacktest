@@ -21,13 +21,14 @@ use crate::{
         },
     },
     depth::HashMapMarketDepth,
-    prelude::{Bot, Event, OrdType, Status, TimeInForce},
+    prelude::{Bot, Event, OrdType, Side, Status, TimeInForce},
     types::{
         EXCH_ASK_DEPTH_EVENT,
         EXCH_BID_DEPTH_EVENT,
         EXCH_BUY_TRADE_EVENT,
         EXCH_EVENT,
         EXCH_SELL_TRADE_EVENT,
+        Fill,
         LOCAL_EVENT,
     },
 };
@@ -448,5 +449,62 @@ fn cancel_before_ack_loses_the_race_to_a_fill() {
     let o = bt.orders(0).get(&1).unwrap();
     assert_eq!(o.status, Status::Filled);
     assert_eq!(o.req, Status::None);
+    assert_eq!(bt.position(0), 2.0);
+}
+
+// ------------------------------------------------------------------------------------------------
+// H5: fills are observable only by polling the order state.
+// ------------------------------------------------------------------------------------------------
+
+/// Each execution of a step is recorded once, with id, side, price, quantity, maker flag and
+/// timestamps; the record is cleared when the next step starts.
+#[test]
+fn fills_of_a_step_are_recorded_once() {
+    let mut bt = build(two_level_ask_book(), ExchangeKind::PartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 7, 101.0, 10.0, TimeInForce::IOC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    let fills = bt.fills(0);
+    assert_eq!(fills.len(), 2);
+    assert_eq!(
+        fills[0],
+        Fill {
+            order_id: 7,
+            side: Side::Buy,
+            price: 100.0,
+            qty: 3.0,
+            leaves_qty: 7.0,
+            maker: false,
+            exch_ts: 110,
+            local_ts: 120,
+        }
+    );
+    assert_eq!((fills[1].price, fills[1].qty, fills[1].leaves_qty), (101.0, 2.0, 5.0));
+
+    goto(&mut bt, 400);
+    assert!(bt.fills(0).is_empty());
+}
+
+/// A fill that happens while a cancel is in flight is recorded, then the order is canceled.
+#[test]
+fn fill_inside_a_cancel_race_is_recorded() {
+    let mut events = base_book();
+    events.push(sell_trade(200, 100.0, 2.0)); // fills 2 of 5 while our cancel is in flight
+    let mut bt = build(events, ExchangeKind::PartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 100.0, 5.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 195);
+    bt.cancel(0, 1, false).unwrap(); // reaches the exchange at 205
+    goto(&mut bt, 300);
+
+    let fills = bt.fills(0);
+    assert_eq!(fills.len(), 1);
+    assert_eq!((fills[0].qty, fills[0].maker, fills[0].exch_ts), (2.0, true, 200));
+    assert_eq!(bt.orders(0).get(&1).unwrap().status, Status::Canceled);
     assert_eq!(bt.position(0), 2.0);
 }

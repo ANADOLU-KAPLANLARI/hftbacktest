@@ -36,7 +36,7 @@ use crate::{
         UNTIL_END_OF_DATA,
         WaitOrderResponse,
     },
-    types::{BuildError, ElapseResult, Event},
+    types::{BuildError, ElapseResult, Event, Fill},
 };
 
 /// Provides asset types.
@@ -811,6 +811,10 @@ where
     ) -> Result<ElapseResult, BacktestError> {
         let mut result = ElapseResult::Ok;
         let mut timestamp = timestamp;
+        // A step's fills are observable until the next step starts.
+        for local in self.local.iter_mut() {
+            local.clear_fills();
+        }
         for (asset_no, local) in self.local.iter().enumerate() {
             self.evs
                 .update_exch_order(asset_no, local.earliest_send_order_timestamp());
@@ -962,6 +966,11 @@ where
                 }
             }
         }
+    }
+
+    #[inline]
+    fn fills(&self, asset_no: usize) -> &[Fill] {
+        self.local.get(asset_no).unwrap().fills()
     }
 
     #[inline]

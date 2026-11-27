@@ -726,6 +726,29 @@ pub enum LiveRequest {
     },
 }
 
+/// One execution of an order as received by the local, recorded by the backtester.
+///
+/// See [`Bot::fills`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fill {
+    /// The order ID.
+    pub order_id: OrderId,
+    /// The order side.
+    pub side: Side,
+    /// The executed price.
+    pub price: f64,
+    /// The executed quantity of this execution.
+    pub qty: f64,
+    /// The quantity of the order left open after this execution.
+    pub leaves_qty: f64,
+    /// Whether this execution was a maker (liquidity-providing) execution.
+    pub maker: bool,
+    /// The exchange timestamp of this execution.
+    pub exch_ts: i64,
+    /// The timestamp at which the local received this execution.
+    pub local_ts: i64,
+}
+
 /// Provides state values.
 ///
 /// **Note:** In a live bot, currently only `position` value is delivered correctly, and other
@@ -811,6 +834,18 @@ where
     /// * `asset_no` - Asset number at which this command will be executed. If `None`, all last
     ///   trades in any assets will be cleared.
     fn clear_last_trades(&mut self, asset_no: Option<usize>);
+
+    /// Returns the executions of this bot's orders that the local received during the last step
+    /// (the last `elapse`, `wait_next_feed`, `wait_order_response`, `goto_end` or order call with
+    /// `wait`), each exactly once, in the order received. The buffer is cleared at the start of
+    /// every step.
+    ///
+    /// The default implementation returns an empty slice; only the backtester records fills.
+    ///
+    /// * `asset_no` - Asset number from which the fills will be retrieved.
+    fn fills(&self, _asset_no: usize) -> &[Fill] {
+        &[]
+    }
 
     /// Returns a hash map of order IDs and their corresponding [`Order`]s.
     ///

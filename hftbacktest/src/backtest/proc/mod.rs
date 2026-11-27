@@ -19,6 +19,7 @@ use crate::{
     backtest::BacktestError,
     depth::MarketDepth,
     prelude::{Event, OrdType, Order, OrderId, Side, StateValues, TimeInForce},
+    types::Fill,
 };
 
 /// Provides local-specific interaction.
@@ -91,6 +92,14 @@ where
 
     /// Clears the last market trades from the buffer.
     fn clear_last_trades(&mut self);
+
+    /// Returns the executions received since the last [`LocalProcessor::clear_fills`].
+    fn fills(&self) -> &[Fill] {
+        &[]
+    }
+
+    /// Clears the recorded executions.
+    fn clear_fills(&mut self) {}
 
     /// Returns the last feed's exchange timestamp and local receipt timestamp.
     fn feed_latency(&self) -> Option<(i64, i64)>;
