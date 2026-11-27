@@ -58,6 +58,8 @@ pub mod recorder;
 
 pub mod data;
 mod evs;
+#[cfg(test)]
+mod fork_tests;
 
 /// Errors that can occur during backtesting.
 #[derive(Error, Debug)]
@@ -128,6 +130,11 @@ pub enum ExchangeKind {
     NoPartialFillExchange,
     /// Uses [PartialFillExchange](`PartialFillExchange`).
     PartialFillExchange,
+    /// Uses [PartialFillExchange](`PartialFillExchange`) in trade-capped mode
+    /// ([`PartialFillExchange::new_trade_capped`]): book crossing alone never fills a resting
+    /// order; fills come only from trades at or through the order price after the queue ahead,
+    /// capped by the traded quantity. Level-2 only.
+    TradeCappedPartialFillExchange,
 }
 
 /// A level-2 asset builder.
@@ -322,6 +329,20 @@ where
             }
             ExchangeKind::PartialFillExchange => {
                 let exch = PartialFillExchange::new(
+                    create_depth(),
+                    State::new(asset_type, fee_model),
+                    queue_model,
+                    order_e2l,
+                );
+
+                Ok(Asset {
+                    local: Box::new(local),
+                    exch: Box::new(exch),
+                    reader,
+                })
+            }
+            ExchangeKind::TradeCappedPartialFillExchange => {
+                let exch = PartialFillExchange::new_trade_capped(
                     create_depth(),
                     State::new(asset_type, fee_model),
                     queue_model,
@@ -542,7 +563,7 @@ where
                     reader,
                 })
             }
-            ExchangeKind::PartialFillExchange => {
+            ExchangeKind::PartialFillExchange | ExchangeKind::TradeCappedPartialFillExchange => {
                 unimplemented!();
             }
         }
@@ -1145,17 +1166,13 @@ mod test {
 
     use crate::{
         backtest::{
-            Backtest,
-            DataSource,
+            Backtest, DataSource,
             ExchangeKind::NoPartialFillExchange,
             L2AssetBuilder,
             assettype::LinearAsset,
             data::Data,
             models::{
-                CommonFees,
-                ConstantLatency,
-                PowerProbQueueFunc3,
-                ProbQueueModel,
+                CommonFees, ConstantLatency, PowerProbQueueFunc3, ProbQueueModel,
                 TradingValueFeeModel,
             },
         },

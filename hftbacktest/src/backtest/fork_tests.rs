@@ -1,0 +1,249 @@
+//! Scenario tests for the fill-model fixes carried by this fork (thin, tick-constrained books).
+//!
+//! Every scenario uses tick size 1, lot size 1, zero feed latency and a constant order latency of
+//! 10 (entry) + 10 (response), so an order submitted at `t` reaches the exchange at `t + 10` and
+//! its response reaches the local at `t + 20` (or `exch_ts + 10` for later fills).
+
+use crate::{
+    backtest::{
+        Backtest,
+        DataSource,
+        ExchangeKind,
+        L2AssetBuilder,
+        assettype::LinearAsset,
+        data::Data,
+        models::{
+            CommonFees,
+            ConstantLatency,
+            QueueModel,
+            RiskAdverseQueueModel,
+            TradingValueFeeModel,
+        },
+    },
+    depth::HashMapMarketDepth,
+    prelude::{Bot, Event, OrdType, Status, TimeInForce},
+    types::{
+        EXCH_ASK_DEPTH_EVENT,
+        EXCH_BID_DEPTH_EVENT,
+        EXCH_BUY_TRADE_EVENT,
+        EXCH_EVENT,
+        EXCH_SELL_TRADE_EVENT,
+        LOCAL_EVENT,
+    },
+};
+
+pub(crate) fn ev(flags: u64, ts: i64, px: f64, qty: f64) -> Event {
+    Event {
+        ev: flags | LOCAL_EVENT,
+        exch_ts: ts,
+        local_ts: ts,
+        px,
+        qty,
+        order_id: 0,
+        ival: 0,
+        fval: 0.0,
+    }
+}
+
+pub(crate) fn bid(ts: i64, px: f64, qty: f64) -> Event {
+    ev(EXCH_BID_DEPTH_EVENT, ts, px, qty)
+}
+
+pub(crate) fn ask(ts: i64, px: f64, qty: f64) -> Event {
+    ev(EXCH_ASK_DEPTH_EVENT, ts, px, qty)
+}
+
+/// A trade where the seller is the aggressor (hits bids, fills resting buys).
+pub(crate) fn sell_trade(ts: i64, px: f64, qty: f64) -> Event {
+    ev(EXCH_SELL_TRADE_EVENT, ts, px, qty)
+}
+
+/// A trade where the buyer is the aggressor (lifts asks, fills resting sells).
+pub(crate) fn buy_trade(ts: i64, px: f64, qty: f64) -> Event {
+    ev(EXCH_BUY_TRADE_EVENT, ts, px, qty)
+}
+
+/// A no-op event that keeps the replay alive until `ts`.
+pub(crate) fn tick(ts: i64) -> Event {
+    Event {
+        ev: EXCH_EVENT | LOCAL_EVENT,
+        exch_ts: ts,
+        local_ts: ts,
+        px: 0.0,
+        qty: 0.0,
+        order_id: 0,
+        ival: 0,
+        fval: 0.0,
+    }
+}
+
+pub(crate) fn build_with<QM>(
+    events: Vec<Event>,
+    kind: ExchangeKind,
+    queue_model: QM,
+) -> Backtest<HashMapMarketDepth>
+where
+    QM: QueueModel<HashMapMarketDepth> + 'static,
+{
+    let mut events = events;
+    events.push(tick(1_000_000));
+    Backtest::builder()
+        .add_asset(
+            L2AssetBuilder::default()
+                .data(vec![DataSource::Data(Data::from_data(&events))])
+                .latency_model(ConstantLatency::new(10, 10))
+                .asset_type(LinearAsset::new(1.0))
+                .fee_model(TradingValueFeeModel::new(CommonFees::new(0.0, 0.0)))
+                .queue_model(queue_model)
+                .exchange(kind)
+                .depth(|| HashMapMarketDepth::new(1.0, 1.0))
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap()
+}
+
+pub(crate) fn build(events: Vec<Event>, kind: ExchangeKind) -> Backtest<HashMapMarketDepth> {
+    build_with(events, kind, RiskAdverseQueueModel::new())
+}
+
+/// Advances the backtest to the absolute timestamp `ts`.
+pub(crate) fn goto(bt: &mut Backtest<HashMapMarketDepth>, ts: i64) {
+    if bt.current_timestamp() == i64::MAX {
+        // Upstream needs a priming elapse before the clock holds a real timestamp.
+        bt.elapse(0).unwrap();
+    }
+    let now = bt.current_timestamp();
+    assert!(ts >= now, "cannot go back in time: {now} -> {ts}");
+    bt.elapse(ts - now).unwrap();
+    assert_eq!(bt.current_timestamp(), ts);
+}
+
+/// Book: bid 99 x 5, ask 101 x 5.
+pub(crate) fn base_book() -> Vec<Event> {
+    vec![bid(1, 99.0, 5.0), ask(1, 101.0, 5.0)]
+}
+
+// ------------------------------------------------------------------------------------------------
+// H1: book crossing fills a resting order in full, whatever traded.
+// ------------------------------------------------------------------------------------------------
+
+/// Documents the upstream (default) behaviour that is kept: the opposite best crossing a resting
+/// order fills it in full although nothing traded.
+#[test]
+fn default_partial_fill_exchange_fills_whole_order_on_book_cross() {
+    let mut events = base_book();
+    events.push(ask(200, 100.0, 3.0)); // best ask moves down onto our buy at 100; no trade
+    let mut bt = build(events, ExchangeKind::PartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 100.0, 5.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::Filled);
+    assert_eq!(o.leaves_qty, 0.0);
+}
+
+/// Trade-capped mode: the same book cross without any trade leaves the order resting, unfilled.
+#[test]
+fn trade_capped_book_cross_without_trade_does_not_fill() {
+    let mut events = base_book();
+    events.push(ask(200, 100.0, 3.0)); // best ask moves down onto our buy at 100; no trade
+    let mut bt = build(events, ExchangeKind::TradeCappedPartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 100.0, 5.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::New);
+    assert_eq!(o.leaves_qty, 5.0);
+}
+
+/// Trade-capped mode: fills come from trades only, capped by the traded quantity, both at the
+/// order price (after the queue ahead, here zero) and through it.
+#[test]
+fn trade_capped_fills_are_capped_by_traded_quantity() {
+    let mut events = base_book();
+    events.push(ask(200, 100.0, 3.0)); // cross, no fill
+    events.push(sell_trade(400, 100.0, 2.0)); // at our price: fills 2 of 5
+    events.push(sell_trade(500, 99.0, 1.0)); // through our price: fills 1, not the rest
+    let mut bt = build(events, ExchangeKind::TradeCappedPartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 100.0, 5.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+
+    goto(&mut bt, 450);
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::PartiallyFilled);
+    assert_eq!(o.leaves_qty, 3.0);
+
+    goto(&mut bt, 600);
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::PartiallyFilled);
+    assert_eq!(o.leaves_qty, 2.0);
+}
+
+/// Trade-capped mode: a trade at our price first consumes the queue ahead.
+#[test]
+fn trade_capped_trade_at_price_fills_after_queue_ahead() {
+    let mut events = base_book();
+    events.push(sell_trade(200, 99.0, 4.0)); // 4 of the 5 ahead of us
+    events.push(sell_trade(300, 99.0, 3.0)); // 1 ahead, then 2 fill us
+    let mut bt = build(events, ExchangeKind::TradeCappedPartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 99.0, 5.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+
+    goto(&mut bt, 250);
+    assert_eq!(bt.orders(0).get(&1).unwrap().leaves_qty, 5.0);
+    goto(&mut bt, 350);
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::PartiallyFilled);
+    assert_eq!(o.leaves_qty, 3.0);
+}
+
+/// Trade-capped mode: one trade is shared by all our resting orders it reaches, most aggressive
+/// first, so the total fill never exceeds the traded quantity.
+#[test]
+fn trade_capped_one_trade_is_shared_between_orders() {
+    let mut events = base_book();
+    events.push(buy_trade(200, 103.0, 3.0)); // through both sells at 102 and 103
+    let mut bt = build(events, ExchangeKind::TradeCappedPartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_sell_order(0, 1, 102.0, 2.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    bt.submit_sell_order(0, 2, 103.0, 2.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    let o1 = bt.orders(0).get(&1).unwrap();
+    let o2 = bt.orders(0).get(&2).unwrap();
+    assert_eq!(o1.status, Status::Filled);
+    // The trade at 103 had 3; 2 went to the better-priced order at 102, the queue at 103 (empty)
+    // comes first and then 1 fills order 2.
+    assert_eq!(o2.leaves_qty, 1.0);
+}
+
+/// Trade-capped mode: a GTC buy crossing the book takes the displayed depth up to its price and
+/// rests the remainder instead of filling it at its own price.
+#[test]
+fn trade_capped_crossing_gtc_rests_the_remainder() {
+    let mut bt = build(base_book(), ExchangeKind::TradeCappedPartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 101.0, 8.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::PartiallyFilled);
+    assert_eq!(o.leaves_qty, 3.0);
+}

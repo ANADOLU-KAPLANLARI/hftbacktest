@@ -75,6 +75,19 @@ use crate::{
 /// results.
 /// (more comment will be added...)
 ///
+/// **Trade-capped mode** ([`PartialFillExchange::new_trade_capped`])
+///
+/// Opt-in mode for thin, tick-constrained books, where the default rules above produce fills that
+/// exceed all traded volume (phantom fills):
+///
+/// - The opposite best crossing a resting order never fills it; the order keeps resting.
+/// - A resting order is filled only by trades at or through its price: a trade through the price
+///   fills it up to the trade quantity; a trade at the price fills it by the part left after the
+///   queue ahead (as estimated by the queue model).
+/// - One trade's quantity is shared by all resting orders it reaches, most aggressive price first
+///   (ties by order id), so the total filled never exceeds the traded quantity.
+/// - A GTC order that crosses the book on arrival takes the displayed depth up to and including its
+///   price; the remainder rests in the book instead of being filled at its own price.
 pub struct PartialFillExchange<AT, LM, QM, MD, FM>
 where
     AT: AssetType,
@@ -96,6 +109,11 @@ where
     queue_model: QM,
 
     filled_orders: Vec<OrderId>,
+
+    // Trade-capped mode: book crossing never fills; fills are capped by traded quantity.
+    trade_capped: bool,
+    // Reused buffer of (price_tick, order_id) for the trade-capped matching.
+    scratch: Vec<(i64, OrderId)>,
 }
 
 impl<AT, LM, QM, MD, FM> PartialFillExchange<AT, LM, QM, MD, FM>
@@ -122,7 +140,95 @@ where
             state,
             queue_model,
             filled_orders: Default::default(),
+            trade_capped: false,
+            scratch: Default::default(),
         }
+    }
+
+    /// Constructs an instance of `PartialFillExchange` in trade-capped mode: book crossing alone
+    /// never fills a resting order, and fills come only from trades at or through the order price
+    /// after the queue ahead, capped by the traded quantity. See the type-level documentation.
+    pub fn new_trade_capped(
+        depth: MD,
+        state: State<AT, FM>,
+        queue_model: QM,
+        order_e2l: ExchToLocal<LM>,
+    ) -> Self {
+        let mut exch = Self::new(depth, state, queue_model, order_e2l);
+        exch.trade_capped = true;
+        exch
+    }
+
+    /// Trade-capped matching of a trade against the resting orders on `side` (the passive side of
+    /// the trade). Orders at prices better than the trade price are filled up to the remaining
+    /// trade quantity; orders at the trade price are filled by what is left after the queue ahead.
+    fn match_trade_capped(
+        &mut self,
+        side: Side,
+        price_tick: i64,
+        qty: f64,
+        timestamp: i64,
+    ) -> Result<(), BacktestError> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        {
+            let orders = self.orders.borrow();
+            for (order_id, order) in orders.iter() {
+                let reached = match side {
+                    Side::Buy => order.price_tick >= price_tick,
+                    _ => order.price_tick <= price_tick,
+                };
+                if order.side == side && reached {
+                    scratch.push((order.price_tick, *order_id));
+                }
+            }
+        }
+        // Most aggressive price first; ties broken by order id for determinism.
+        if side == Side::Buy {
+            scratch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        } else {
+            scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        }
+
+        let lot_size = self.depth.lot_size();
+        let mut remaining = qty;
+        let orders = self.orders.clone();
+        let mut result = Ok(());
+        for &(order_price_tick, order_id) in scratch.iter() {
+            let mut orders_borrowed = orders.borrow_mut();
+            let order = orders_borrowed.get_mut(&order_id).unwrap();
+            let exec_qty = if order_price_tick == price_tick {
+                // Updates the order's queue position with what is left of the trade.
+                self.queue_model.trade(order, remaining, &self.depth);
+                self.queue_model
+                    .is_filled(order, &self.depth)
+                    .min(order.leaves_qty)
+                    .min(remaining)
+            } else {
+                order.leaves_qty.min(remaining)
+            };
+            if (exec_qty / lot_size).round() <= 0.0 {
+                continue;
+            }
+            // Snaps to a full fill when the remainder is below one lot.
+            let exec_qty = if ((order.leaves_qty - exec_qty) / lot_size).round() <= 0.0 {
+                order.leaves_qty
+            } else {
+                exec_qty
+            };
+            remaining -= exec_qty;
+            if let Err(e) = self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty) {
+                result = Err(e);
+                break;
+            }
+            if order.status == Status::Filled {
+                self.filled_orders.push(order_id);
+            }
+        }
+        self.scratch = scratch;
+        result?;
+        self.remove_filled_orders();
+        Ok(())
     }
 
     fn check_if_sell_filled(
@@ -451,6 +557,9 @@ where
                                 Ok(())
                             }
                             TimeInForce::GTC => {
+                                if self.trade_capped {
+                                    return self.take_then_rest(order, timestamp);
+                                }
                                 // Takes the market.
                                 for t in self.depth.best_ask_tick()..order.price_tick {
                                     let qty = self.depth.ask_qty_at_tick(t);
@@ -579,6 +688,9 @@ where
                                 Ok(())
                             }
                             TimeInForce::GTC => {
+                                if self.trade_capped {
+                                    return self.take_then_rest(order, timestamp);
+                                }
                                 // Takes the market.
                                 for t in (order.price_tick..=self.depth.best_bid_tick()).rev() {
                                     let qty = self.depth.bid_qty_at_tick(t);
@@ -649,6 +761,54 @@ where
                 OrdType::Unsupported => Err(BacktestError::InvalidOrderRequest),
             }
         }
+    }
+
+    /// Trade-capped mode: a GTC limit order crossing the book takes the displayed depth up to and
+    /// including its price, then rests in the book with what is left, instead of being filled at its
+    /// own price beyond the displayed depth.
+    fn take_then_rest(&mut self, order: &mut Order, timestamp: i64) -> Result<(), BacktestError> {
+        if order.side == Side::Buy {
+            for t in self.depth.best_ask_tick()..=order.price_tick {
+                let qty = self.depth.ask_qty_at_tick(t);
+                if qty > 0.0 {
+                    let exec_qty = qty.min(order.leaves_qty);
+                    self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                }
+                if order.status == Status::Filled {
+                    return Ok(());
+                }
+            }
+        } else {
+            for t in (order.price_tick..=self.depth.best_bid_tick()).rev() {
+                let qty = self.depth.bid_qty_at_tick(t);
+                if qty > 0.0 {
+                    let exec_qty = qty.min(order.leaves_qty);
+                    self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                }
+                if order.status == Status::Filled {
+                    return Ok(());
+                }
+            }
+        }
+        // Rests the remainder. Its queue position starts from the displayed quantity on its own
+        // side at its price (normally zero, since the order is better than the best).
+        self.queue_model.new_order(order, &self.depth);
+        if order.status != Status::PartiallyFilled {
+            order.status = Status::New;
+        }
+        let book = if order.side == Side::Buy {
+            &mut self.buy_orders
+        } else {
+            &mut self.sell_orders
+        };
+        book.entry(order.price_tick)
+            .or_default()
+            .insert(order.order_id);
+        order.exch_timestamp = timestamp;
+        self.orders
+            .borrow_mut()
+            .insert(order.order_id, order.clone());
+        Ok(())
     }
 
     fn ack_cancel(&mut self, order: &mut Order, timestamp: i64) -> Result<(), BacktestError> {
@@ -756,7 +916,7 @@ where
                 self.depth
                     .update_bid_depth(event.px, event.qty, event.exch_ts);
             self.on_bid_qty_chg(price_tick, prev_qty, new_qty);
-            if best_bid_tick > prev_best_bid_tick {
+            if !self.trade_capped && best_bid_tick > prev_best_bid_tick {
                 self.on_best_bid_update(prev_best_bid_tick, best_bid_tick, timestamp)?;
             }
         } else if event.is(EXCH_ASK_DEPTH_EVENT) || event.is(EXCH_ASK_DEPTH_SNAPSHOT_EVENT) {
@@ -764,9 +924,15 @@ where
                 self.depth
                     .update_ask_depth(event.px, event.qty, event.exch_ts);
             self.on_ask_qty_chg(price_tick, prev_qty, new_qty);
-            if best_ask_tick < prev_best_ask_tick {
+            if !self.trade_capped && best_ask_tick < prev_best_ask_tick {
                 self.on_best_ask_update(prev_best_ask_tick, best_ask_tick, timestamp)?;
             }
+        } else if self.trade_capped && event.is(EXCH_BUY_TRADE_EVENT) {
+            let price_tick = (event.px / self.depth.tick_size()).round() as i64;
+            self.match_trade_capped(Side::Sell, price_tick, event.qty, event.exch_ts)?;
+        } else if self.trade_capped && event.is(EXCH_SELL_TRADE_EVENT) {
+            let price_tick = (event.px / self.depth.tick_size()).round() as i64;
+            self.match_trade_capped(Side::Buy, price_tick, event.qty, event.exch_ts)?;
         } else if event.is(EXCH_BUY_TRADE_EVENT) {
             let price_tick = (event.px / self.depth.tick_size()).round() as i64;
             let qty = event.qty;
