@@ -98,8 +98,12 @@ where
                 wait_resp_order_received = true;
             }
 
-            // Processes receiving order response.
-            if order.status == Status::Filled {
+            // Processes receiving order response. Every execution, full or partial, arrives as its
+            // own response carrying the executed quantity of that execution.
+            if order.req != Status::Rejected
+                && (order.status == Status::Filled || order.status == Status::PartiallyFilled)
+                && order.exec_qty > 0.0
+            {
                 self.state.apply_fill(&order);
             }
             // Applies the received order response to the local orders.

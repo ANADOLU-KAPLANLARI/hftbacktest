@@ -114,6 +114,10 @@ where
     trade_capped: bool,
     // Reused buffer of (price_tick, order_id) for the trade-capped matching.
     scratch: Vec<(i64, OrderId)>,
+
+    // Set when a fill response has been sent while processing the current order request, so the
+    // final response is not sent again for an execution the local has already received.
+    fill_responded: bool,
 }
 
 impl<AT, LM, QM, MD, FM> PartialFillExchange<AT, LM, QM, MD, FM>
@@ -142,6 +146,7 @@ where
             filled_orders: Default::default(),
             trade_capped: false,
             scratch: Default::default(),
+            fill_responded: false,
         }
     }
 
@@ -346,6 +351,7 @@ where
 
         if MAKE_RESPONSE {
             self.order_e2l.respond(order.clone());
+            self.fill_responded = true;
         }
         Ok(())
     }
@@ -525,7 +531,7 @@ where
                                         let qty = self.depth.ask_qty_at_tick(t);
                                         if qty > 0.0 {
                                             let exec_qty = qty.min(order.leaves_qty);
-                                            self.fill::<false>(
+                                            self.fill::<true>(
                                                 order, timestamp, false, t, exec_qty,
                                             )?;
                                             if order.status == Status::Filled {
@@ -546,7 +552,7 @@ where
                                     let qty = self.depth.ask_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -565,7 +571,7 @@ where
                                     let qty = self.depth.ask_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -577,7 +583,7 @@ where
                                 // though it simulates partial fill, if the order size is not small enough,
                                 // it introduces unreality.
                                 let (price_tick, leaves_qty) = (order.price_tick, order.leaves_qty);
-                                self.fill::<false>(order, timestamp, false, price_tick, leaves_qty)
+                                self.fill::<true>(order, timestamp, false, price_tick, leaves_qty)
                             }
                             TimeInForce::Unsupported => Err(BacktestError::InvalidOrderRequest),
                         }
@@ -614,7 +620,7 @@ where
                         let qty = self.depth.ask_qty_at_tick(t);
                         if qty > 0.0 {
                             let exec_qty = qty.min(order.leaves_qty);
-                            self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                            self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                         }
                         if order.status == Status::Filled {
                             return Ok(());
@@ -656,7 +662,7 @@ where
                                         let qty = self.depth.bid_qty_at_tick(t);
                                         if qty > 0.0 {
                                             let exec_qty = qty.min(order.leaves_qty);
-                                            self.fill::<false>(
+                                            self.fill::<true>(
                                                 order, timestamp, false, t, exec_qty,
                                             )?;
                                             if order.status == Status::Filled {
@@ -677,7 +683,7 @@ where
                                     let qty = self.depth.bid_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -696,7 +702,7 @@ where
                                     let qty = self.depth.bid_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -708,7 +714,7 @@ where
                                 // though it simulates partial fill, if the order size is not small enough,
                                 // it introduces unreality.
                                 let (price_tick, leaves_qty) = (order.price_tick, order.leaves_qty);
-                                self.fill::<false>(order, timestamp, false, price_tick, leaves_qty)
+                                self.fill::<true>(order, timestamp, false, price_tick, leaves_qty)
                             }
                             _ => {
                                 unreachable!();
@@ -748,7 +754,7 @@ where
                         let qty = self.depth.bid_qty_at_tick(t);
                         if qty > 0.0 {
                             let exec_qty = qty.min(order.leaves_qty);
-                            self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                            self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                         }
                         if order.status == Status::Filled {
                             return Ok(());
@@ -767,12 +773,14 @@ where
     /// including its price, then rests in the book with what is left, instead of being filled at its
     /// own price beyond the displayed depth.
     fn take_then_rest(&mut self, order: &mut Order, timestamp: i64) -> Result<(), BacktestError> {
+        let mut executed = false;
         if order.side == Side::Buy {
             for t in self.depth.best_ask_tick()..=order.price_tick {
                 let qty = self.depth.ask_qty_at_tick(t);
                 if qty > 0.0 {
                     let exec_qty = qty.min(order.leaves_qty);
-                    self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                    self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                    executed = true;
                 }
                 if order.status == Status::Filled {
                     return Ok(());
@@ -783,7 +791,8 @@ where
                 let qty = self.depth.bid_qty_at_tick(t);
                 if qty > 0.0 {
                     let exec_qty = qty.min(order.leaves_qty);
-                    self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                    self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                    executed = true;
                 }
                 if order.status == Status::Filled {
                     return Ok(());
@@ -793,7 +802,7 @@ where
         // Rests the remainder. Its queue position starts from the displayed quantity on its own
         // side at its price (normally zero, since the order is better than the best).
         self.queue_model.new_order(order, &self.depth);
-        if order.status != Status::PartiallyFilled {
+        if !executed {
             order.status = Status::New;
         }
         let book = if order.side == Side::Buy {
@@ -996,6 +1005,7 @@ where
         _wait_resp_order_id: Option<OrderId>,
     ) -> Result<bool, BacktestError> {
         while let Some(mut order) = self.order_e2l.receive(timestamp) {
+            self.fill_responded = false;
             // Processes a new order.
             if order.req == Status::New {
                 order.req = Status::None;
@@ -1013,8 +1023,13 @@ where
             } else {
                 return Err(BacktestError::InvalidOrderRequest);
             }
-            // Makes the response.
-            self.order_e2l.respond(order);
+            // Makes the response, unless the last execution already sent it: every execution of a
+            // liquidity-taking order is responded on its own, so that the local applies each one.
+            if !(self.fill_responded
+                && (order.status == Status::Filled || order.status == Status::PartiallyFilled))
+            {
+                self.order_e2l.respond(order);
+            }
         }
         Ok(false)
     }

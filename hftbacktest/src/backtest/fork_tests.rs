@@ -247,3 +247,99 @@ fn trade_capped_crossing_gtc_rests_the_remainder() {
     assert_eq!(o.status, Status::PartiallyFilled);
     assert_eq!(o.leaves_qty, 3.0);
 }
+
+// ------------------------------------------------------------------------------------------------
+// H2: executions that do not end in `Filled` never reach the local position and balance.
+// ------------------------------------------------------------------------------------------------
+
+/// Book for the taker tests: bid 99 x 5, ask 100 x 3, ask 101 x 2.
+fn two_level_ask_book() -> Vec<Event> {
+    vec![bid(1, 99.0, 5.0), ask(1, 100.0, 3.0), ask(1, 101.0, 2.0)]
+}
+
+/// An IOC larger than the reachable depth executes 3 @ 100 + 2 @ 101 and expires the rest; the
+/// local position and balance must hold the executed 5.
+#[test]
+fn ioc_larger_than_depth_applies_executed_part() {
+    let mut bt = build(two_level_ask_book(), ExchangeKind::PartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 101.0, 10.0, TimeInForce::IOC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    assert_eq!(bt.orders(0).get(&1).unwrap().status, Status::Expired);
+    let sv = bt.state_values(0);
+    assert_eq!(sv.position, 5.0);
+    assert_eq!(sv.balance, -(3.0 * 100.0 + 2.0 * 101.0));
+    assert_eq!(sv.num_trades, 2);
+}
+
+/// A GTC taking two levels then filling the rest at its price: all 4 must reach the position.
+#[test]
+fn gtc_multi_level_take_applies_every_execution() {
+    let mut bt = build(two_level_ask_book(), ExchangeKind::PartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 101.0, 4.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    assert_eq!(bt.orders(0).get(&1).unwrap().status, Status::Filled);
+    let sv = bt.state_values(0);
+    assert_eq!(sv.position, 4.0);
+    assert_eq!(sv.balance, -(3.0 * 100.0 + 1.0 * 101.0));
+}
+
+/// A FOK across two levels: both executions reach the position.
+#[test]
+fn fok_multi_level_applies_every_execution() {
+    let mut bt = build(two_level_ask_book(), ExchangeKind::PartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 101.0, 5.0, TimeInForce::FOK, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    assert_eq!(bt.orders(0).get(&1).unwrap().status, Status::Filled);
+    assert_eq!(bt.position(0), 5.0);
+}
+
+/// A resting order partially filled by a trade, then canceled: the partial execution counts once.
+#[test]
+fn maker_partial_fill_applies_once_then_cancel_keeps_it() {
+    let mut events = base_book();
+    events.push(sell_trade(200, 100.0, 2.0)); // fills 2 of our 5 at 100 (queue ahead 0)
+    let mut bt = build(events, ExchangeKind::PartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 100.0, 5.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    assert_eq!(bt.orders(0).get(&1).unwrap().status, Status::PartiallyFilled);
+    assert_eq!(bt.position(0), 2.0);
+
+    bt.cancel(0, 1, false).unwrap();
+    goto(&mut bt, 400);
+    assert_eq!(bt.orders(0).get(&1).unwrap().status, Status::Canceled);
+    let sv = bt.state_values(0);
+    assert_eq!(sv.position, 2.0);
+    assert_eq!(sv.balance, -200.0);
+    assert_eq!(sv.num_trades, 1);
+}
+
+/// Trade-capped mode: the displayed depth taken by a crossing GTC reaches the position; the rested
+/// remainder does not.
+#[test]
+fn trade_capped_crossing_gtc_applies_taken_part() {
+    let mut bt = build(base_book(), ExchangeKind::TradeCappedPartialFillExchange);
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 101.0, 8.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 300);
+
+    assert_eq!(bt.position(0), 5.0);
+    assert_eq!(bt.state_values(0).num_trades, 1);
+}
