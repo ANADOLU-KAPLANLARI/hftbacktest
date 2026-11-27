@@ -46,6 +46,7 @@ where
     trades: Vec<Event>,
     last_feed_latency: Option<(i64, i64)>,
     last_order_latency: Option<(i64, i64, i64)>,
+    cancel_before_ack: bool,
 }
 
 impl<AT, LM, MD, FM> Local<AT, LM, MD, FM>
@@ -70,7 +71,18 @@ where
             trades: Vec::with_capacity(last_trades_cap),
             last_feed_latency: None,
             last_order_latency: None,
+            cancel_before_ack: false,
         }
+    }
+
+    /// Allows canceling an order whose new-order request is still in flight (not yet acknowledged
+    /// by the exchange), as venues accept a cancel right after the new order. The cancel request is
+    /// sent at once and reaches the exchange after the new order when the entry latency is the same
+    /// for both; if it overtakes the new order, the exchange rejects it as an unknown order and the
+    /// local order stays open. Off by default, where such a cancel returns
+    /// [`BacktestError::OrderRequestInProcess`].
+    pub fn set_cancel_before_ack(&mut self, cancel_before_ack: bool) {
+        self.cancel_before_ack = cancel_before_ack;
     }
 
     pub fn process_recv_order_<const USE_HANDLER: bool, Handler>(
@@ -223,7 +235,8 @@ where
             .get_mut(&order_id)
             .ok_or(BacktestError::OrderNotFound)?;
 
-        if order.req != Status::None {
+        let pending_new = order.req == Status::New && order.status == Status::None;
+        if order.req != Status::None && !(self.cancel_before_ack && pending_new) {
             return Err(BacktestError::OrderRequestInProcess);
         }
 

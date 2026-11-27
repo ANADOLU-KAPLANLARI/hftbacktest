@@ -147,6 +147,7 @@ pub struct L2AssetBuilder<LM, AT, QM, MD, FM> {
     fee_model: Option<FM>,
     exch_kind: ExchangeKind,
     last_trades_cap: usize,
+    cancel_before_ack: bool,
     queue_model: Option<QM>,
     depth_builder: Option<Box<dyn Fn() -> MD>>,
 }
@@ -170,6 +171,7 @@ where
             fee_model: None,
             exch_kind: ExchangeKind::NoPartialFillExchange,
             last_trades_cap: 0,
+            cancel_before_ack: false,
             queue_model: None,
             depth_builder: None,
         }
@@ -238,6 +240,16 @@ where
         }
     }
 
+    /// Allows canceling an order whose new-order request is not yet acknowledged; see
+    /// [`Local::set_cancel_before_ack`]. The default value is `false` (upstream behaviour: the
+    /// cancel is refused with [`BacktestError::OrderRequestInProcess`]).
+    pub fn cancel_before_ack(self, cancel_before_ack: bool) -> Self {
+        Self {
+            cancel_before_ack,
+            ..self
+        }
+    }
+
     /// Sets a queue model.
     pub fn queue_model(self, queue_model: QM) -> Self {
         Self {
@@ -293,12 +305,13 @@ where
 
         let (order_e2l, order_l2e) = order_bus(order_latency);
 
-        let local = Local::new(
+        let mut local = Local::new(
             create_depth(),
             State::new(asset_type, fee_model),
             self.last_trades_cap,
             order_l2e,
         );
+        local.set_cancel_before_ack(self.cancel_before_ack);
 
         let queue_model = self
             .queue_model

@@ -85,6 +85,18 @@ pub(crate) fn build_with<QM>(
 where
     QM: QueueModel<HashMapMarketDepth> + 'static,
 {
+    build_opts(events, kind, queue_model, false)
+}
+
+pub(crate) fn build_opts<QM>(
+    events: Vec<Event>,
+    kind: ExchangeKind,
+    queue_model: QM,
+    cancel_before_ack: bool,
+) -> Backtest<HashMapMarketDepth>
+where
+    QM: QueueModel<HashMapMarketDepth> + 'static,
+{
     let mut events = events;
     events.push(tick(1_000_000));
     Backtest::builder()
@@ -96,6 +108,7 @@ where
                 .fee_model(TradingValueFeeModel::new(CommonFees::new(0.0, 0.0)))
                 .queue_model(queue_model)
                 .exchange(kind)
+                .cancel_before_ack(cancel_before_ack)
                 .depth(|| HashMapMarketDepth::new(1.0, 1.0))
                 .build()
                 .unwrap(),
@@ -375,4 +388,65 @@ fn wait_order_response_before_first_elapse_works() {
     let mut bt = build(base_book(), ExchangeKind::PartialFillExchange);
     bt.wait_order_response(0, 1, 100).unwrap();
     assert_eq!(bt.current_timestamp(), 101);
+}
+
+// ------------------------------------------------------------------------------------------------
+// H4: a cancel of an order not yet acknowledged is refused.
+// ------------------------------------------------------------------------------------------------
+
+/// Default (upstream) behaviour is kept: the cancel is refused while the new order is in flight.
+#[test]
+fn default_cancel_before_ack_is_refused() {
+    let mut bt = build(base_book(), ExchangeKind::PartialFillExchange);
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 98.0, 1.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 101);
+    assert!(matches!(
+        bt.cancel(0, 1, false),
+        Err(crate::backtest::BacktestError::OrderRequestInProcess)
+    ));
+}
+
+/// Opt-in: a cancel 1 after the send is accepted, reaches the exchange after the new order and
+/// cancels it.
+#[test]
+fn cancel_before_ack_is_queued_behind_the_new_order() {
+    let mut bt = build_opts(
+        base_book(),
+        ExchangeKind::PartialFillExchange,
+        RiskAdverseQueueModel::new(),
+        true,
+    );
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 98.0, 1.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 101);
+    bt.cancel(0, 1, false).unwrap();
+    goto(&mut bt, 200);
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::Canceled);
+    assert_eq!(o.req, Status::None);
+}
+
+/// Opt-in: when the new order executes on arrival, the in-flight cancel is rejected and the fill
+/// stands.
+#[test]
+fn cancel_before_ack_loses_the_race_to_a_fill() {
+    let mut bt = build_opts(
+        base_book(),
+        ExchangeKind::PartialFillExchange,
+        RiskAdverseQueueModel::new(),
+        true,
+    );
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 101.0, 2.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 101);
+    bt.cancel(0, 1, false).unwrap();
+    goto(&mut bt, 200);
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::Filled);
+    assert_eq!(o.req, Status::None);
+    assert_eq!(bt.position(0), 2.0);
 }
