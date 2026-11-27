@@ -508,3 +508,31 @@ fn fill_inside_a_cancel_race_is_recorded() {
     assert_eq!(bt.orders(0).get(&1).unwrap().status, Status::Canceled);
     assert_eq!(bt.position(0), 2.0);
 }
+
+// ------------------------------------------------------------------------------------------------
+// H6: pro-rata queue model.
+// ------------------------------------------------------------------------------------------------
+
+/// End to end in trade-capped mode: our buy joins 4 ahead at 99; half of the level cancels, so 2
+/// remain ahead pro rata, and a 3-lot trade fills 1.
+#[test]
+fn pro_rata_queue_fills_after_cancels_ahead() {
+    use crate::backtest::models::ProRataQueueModel;
+
+    let mut events = vec![bid(1, 99.0, 4.0), ask(1, 101.0, 5.0)];
+    events.push(bid(200, 99.0, 2.0)); // 2 of the 4 ahead cancel: 4 * (1 - 2/4) = 2 ahead
+    events.push(sell_trade(300, 99.0, 3.0)); // 2 ahead, then 1 fills us
+    let mut bt = build_with(
+        events,
+        ExchangeKind::TradeCappedPartialFillExchange,
+        ProRataQueueModel::new(),
+    );
+
+    goto(&mut bt, 100);
+    bt.submit_buy_order(0, 1, 99.0, 5.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    goto(&mut bt, 400);
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.leaves_qty, 4.0);
+    assert_eq!(bt.position(0), 1.0);
+}
