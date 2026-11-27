@@ -343,3 +343,36 @@ fn trade_capped_crossing_gtc_applies_taken_part() {
     assert_eq!(bt.position(0), 5.0);
     assert_eq!(bt.state_values(0).num_trades, 1);
 }
+
+// ------------------------------------------------------------------------------------------------
+// H3: the clock starts at the `i64::MAX` sentinel until the first elapse.
+// ------------------------------------------------------------------------------------------------
+
+/// The clock holds the first event's timestamp right after build.
+#[test]
+fn clock_starts_at_first_event() {
+    let bt = build(base_book(), ExchangeKind::PartialFillExchange);
+    assert_eq!(bt.current_timestamp(), 1);
+}
+
+/// An order submitted before any elapse is stamped with the first event's timestamp (upstream:
+/// `i64::MAX + entry latency` overflows).
+#[test]
+fn submit_before_first_elapse_works() {
+    let mut bt = build(base_book(), ExchangeKind::PartialFillExchange);
+    bt.submit_buy_order(0, 1, 98.0, 1.0, TimeInForce::GTC, OrdType::Limit, false)
+        .unwrap();
+    bt.elapse(100).unwrap();
+    assert_eq!(bt.current_timestamp(), 101);
+    let o = bt.orders(0).get(&1).unwrap();
+    assert_eq!(o.status, Status::New);
+    assert_eq!(o.local_timestamp, 1);
+}
+
+/// Waiting for an order response before any elapse does not overflow the clock.
+#[test]
+fn wait_order_response_before_first_elapse_works() {
+    let mut bt = build(base_book(), ExchangeKind::PartialFillExchange);
+    bt.wait_order_response(0, 1, 100).unwrap();
+    assert_eq!(bt.current_timestamp(), 101);
+}

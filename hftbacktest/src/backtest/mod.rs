@@ -590,7 +590,10 @@ pub struct BacktestBuilder<MD> {
     exch: Vec<BacktestProcessorState<Box<dyn Processor>>>,
 }
 
-impl<MD> BacktestBuilder<MD> {
+impl<MD> BacktestBuilder<MD>
+where
+    MD: MarketDepth,
+{
     /// Adds [`Asset`], which will undergo simulation within the backtester.
     pub fn add_asset(self, asset: Asset<dyn LocalProcessor<MD>, dyn Processor, Event>) -> Self {
         let mut self_ = Self { ..self };
@@ -610,12 +613,19 @@ impl<MD> BacktestBuilder<MD> {
         if self.local.len() != num_assets || self.exch.len() != num_assets {
             panic!();
         }
-        Ok(Backtest {
+        let mut backtest = Backtest {
             cur_ts: i64::MAX,
+            started: false,
             evs: EventSet::new(num_assets),
             local: self.local,
             exch: self.exch,
-        })
+        };
+        // Initializes the clock from the first event, so that the current timestamp is valid
+        // before the first elapse and orders can be submitted right away.
+        backtest
+            .start()
+            .map_err(|err| BuildError::Error(err.into()))?;
+        Ok(backtest)
     }
 }
 
@@ -624,6 +634,7 @@ impl<MD> BacktestBuilder<MD> {
 /// result in slightly slower performance compared to [`Backtest`].
 pub struct Backtest<MD> {
     cur_ts: i64,
+    started: bool,
     evs: EventSet,
     local: Vec<BacktestProcessorState<Box<dyn LocalProcessor<MD>>>>,
     exch: Vec<BacktestProcessorState<Box<dyn Processor>>>,
@@ -728,8 +739,23 @@ where
             local,
             exch,
             cur_ts: i64::MAX,
+            started: false,
             evs: EventSet::new(num_assets),
         }
+    }
+
+    /// Initializes the event set and sets the clock to the timestamp of the first event, once.
+    /// Until then the clock holds the `i64::MAX` sentinel. Returns `false` if there is no data.
+    fn start(&mut self) -> Result<bool, BacktestError> {
+        if !self.started {
+            self.initialize_evs()?;
+            self.started = true;
+            match self.evs.next() {
+                Some(ev) => self.cur_ts = ev.timestamp,
+                None => return Ok(false),
+            }
+        }
+        Ok(self.cur_ts != i64::MAX)
     }
 
     fn initialize_evs(&mut self) -> Result<(), BacktestError> {
@@ -759,16 +785,8 @@ where
     }
 
     pub fn goto_end(&mut self) -> Result<ElapseResult, BacktestError> {
-        if self.cur_ts == i64::MAX {
-            self.initialize_evs()?;
-            match self.evs.next() {
-                Some(ev) => {
-                    self.cur_ts = ev.timestamp;
-                }
-                None => {
-                    return Ok(ElapseResult::EndOfData);
-                }
-            }
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
         }
         self.goto::<false>(UNTIL_END_OF_DATA, WaitOrderResponse::None)
     }
@@ -949,6 +967,7 @@ where
         order_type: OrdType,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.submit_order(
             order_id,
@@ -980,6 +999,7 @@ where
         order_type: OrdType,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.submit_order(
             order_id,
@@ -1006,6 +1026,7 @@ where
         order: OrderRequest,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.submit_order(
             order.order_id,
@@ -1038,6 +1059,7 @@ where
         qty: f64,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.modify(order_id, price, qty, self.cur_ts)?;
 
@@ -1057,6 +1079,7 @@ where
         order_id: OrderId,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.cancel(order_id, self.cur_ts)?;
 
@@ -1093,8 +1116,11 @@ where
         order_id: OrderId,
         timeout: i64,
     ) -> Result<ElapseResult, BacktestError> {
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
+        }
         self.goto::<false>(
-            self.cur_ts + timeout,
+            self.cur_ts.saturating_add(timeout),
             WaitOrderResponse::Specified { asset_no, order_id },
         )
     }
@@ -1105,16 +1131,8 @@ where
         include_order_resp: bool,
         timeout: i64,
     ) -> Result<ElapseResult, Self::Error> {
-        if self.cur_ts == i64::MAX {
-            self.initialize_evs()?;
-            match self.evs.next() {
-                Some(ev) => {
-                    self.cur_ts = ev.timestamp;
-                }
-                None => {
-                    return Ok(ElapseResult::EndOfData);
-                }
-            }
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
         }
         if include_order_resp {
             self.goto::<true>(self.cur_ts + timeout, WaitOrderResponse::Any)
@@ -1125,16 +1143,8 @@ where
 
     #[inline]
     fn elapse(&mut self, duration: i64) -> Result<ElapseResult, Self::Error> {
-        if self.cur_ts == i64::MAX {
-            self.initialize_evs()?;
-            match self.evs.next() {
-                Some(ev) => {
-                    self.cur_ts = ev.timestamp;
-                }
-                None => {
-                    return Ok(ElapseResult::EndOfData);
-                }
-            }
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
         }
         self.goto::<false>(self.cur_ts + duration, WaitOrderResponse::None)
     }
