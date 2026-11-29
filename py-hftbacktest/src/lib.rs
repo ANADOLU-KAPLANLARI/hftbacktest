@@ -555,6 +555,12 @@ pub fn build_hashmap_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<
             ));
         }
 
+        if asset.cancel_before_ack && matches!(asset.queue_model, QueueModel::L3FIFOQueueModel {}) {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "cancel_before_ack is unsupported with the L3 queue model.",
+            ));
+        }
+
         let asst = build_asset!(
             asset,
             HashMapMarketDepth,
@@ -616,6 +622,12 @@ pub fn build_roivec_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<u
         {
             return PyResult::Err(PyErr::new::<PyValueError, _>(
                 "L3PartialFillExchange is unsupported.",
+            ));
+        }
+
+        if asset.cancel_before_ack && matches!(asset.queue_model, QueueModel::L3FIFOQueueModel {}) {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "cancel_before_ack is unsupported with the L3 queue model.",
             ));
         }
 

@@ -170,3 +170,11 @@ def test_h6_pro_rata_queue_model():
     f_pr, pos_pr, _ = run(asset(rows, 'partial', 'prorata'), script)
     assert f_ra == [] and pos_ra == 0
     assert len(f_pr) == 1 and abs(f_pr[0][3] - 0.5) < 1e-9 and abs(pos_pr - 0.5) < 1e-9
+
+
+def test_cancel_before_ack_is_rejected_with_l3_queue_model():
+    import pytest
+    a = BacktestAsset().data([feed(BOOK + END)]).linear_asset(1.0).constant_order_latency(ENTRY, RESP)
+    a = a.tick_size(0.5).lot_size(0.1).no_partial_fill_exchange().l3_fifo_queue_model().cancel_before_ack(True)
+    with pytest.raises(ValueError):
+        HashMapMarketDepthBacktest([a])

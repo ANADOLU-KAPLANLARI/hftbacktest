@@ -731,7 +731,9 @@ class HashMapMarketDepthBacktest:
             received during the last step (the last `elapse`, `wait_next_feed`,
             `wait_order_response`, `goto_end` or order call with `wait`), each exactly once, in the
             order received. Each partial execution is its own record, with its own `qty` and
-            `leaves_qty`. The buffer is cleared at the start of every step.
+            `leaves_qty`. The buffer is cleared at the start of every step. The array is a view
+            of the backtester's buffer (like :func:`last_trades`): it is valid until the next step
+            or `close`; copy it to keep the records.
         """
         length = uint64(0)
         len_ptr = ptr_from_val(length)
@@ -1199,7 +1201,9 @@ class ROIVectorMarketDepthBacktest:
             received during the last step (the last `elapse`, `wait_next_feed`,
             `wait_order_response`, `goto_end` or order call with `wait`), each exactly once, in the
             order received. Each partial execution is its own record, with its own `qty` and
-            `leaves_qty`. The buffer is cleared at the start of every step.
+            `leaves_qty`. The buffer is cleared at the start of every step. The array is a view
+            of the backtester's buffer (like :func:`last_trades`): it is valid until the next step
+            or `close`; copy it to keep the records.
         """
         length = uint64(0)
         len_ptr = ptr_from_val(length)
