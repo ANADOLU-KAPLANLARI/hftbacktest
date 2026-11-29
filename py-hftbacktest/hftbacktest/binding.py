@@ -27,7 +27,7 @@ from . import _hftbacktest
 from .intrinsic import ptr_from_val, address_as_void_pointer, val_from_ptr, is_null_ptr
 from .order import order_dtype, Order, Order_
 from .state import StateValues, StateValues_
-from .types import event_dtype, state_values_dtype, EVENT_ARRAY, DEPTH_EVENT, BUY_EVENT, SELL_EVENT
+from .types import fill_dtype, event_dtype, state_values_dtype, EVENT_ARRAY, DEPTH_EVENT, BUY_EVENT, SELL_EVENT
 
 LIVE_FEATURE = 'build_hashmap_livebot' in dir(_hftbacktest)
 
@@ -577,6 +577,10 @@ hashmapbt_last_trades = lib.hashmapbt_last_trades
 hashmapbt_last_trades.restype = c_void_p
 hashmapbt_last_trades.argtypes = [c_void_p, c_uint64, POINTER(c_uint64)]
 
+hashmapbt_fills = lib.hashmapbt_fills
+hashmapbt_fills.restype = c_void_p
+hashmapbt_fills.argtypes = [c_void_p, c_uint64, POINTER(c_uint64)]
+
 hashmapbt_num_assets = lib.hashmapbt_num_assets
 hashmapbt_num_assets.restype = c_uint64
 hashmapbt_num_assets.argtypes = [c_void_p]
@@ -715,6 +719,27 @@ class HashMapMarketDepthBacktest:
             address_as_void_pointer(ptr),
             val_from_ptr(len_ptr),
             event_dtype
+        )
+
+    def fills(self, asset_no: uint64):
+        """
+        Args:
+            asset_no: Asset number from which the fills will be retrieved.
+
+        Returns:
+            An array of `fill_dtype` with every execution of this bot's orders that the local
+            received during the last step (the last `elapse`, `wait_next_feed`,
+            `wait_order_response`, `goto_end` or order call with `wait`), each exactly once, in the
+            order received. Each partial execution is its own record, with its own `qty` and
+            `leaves_qty`. The buffer is cleared at the start of every step.
+        """
+        length = uint64(0)
+        len_ptr = ptr_from_val(length)
+        ptr = hashmapbt_fills(self.ptr, asset_no, len_ptr)
+        return numba.carray(
+            address_as_void_pointer(ptr),
+            val_from_ptr(len_ptr),
+            fill_dtype
         )
 
     def clear_last_trades(self, asset_no: uint64) -> None:
@@ -1024,6 +1049,10 @@ roivecbt_last_trades = lib.roivecbt_last_trades
 roivecbt_last_trades.restype = c_void_p
 roivecbt_last_trades.argtypes = [c_void_p, c_uint64, POINTER(c_uint64)]
 
+roivecbt_fills = lib.roivecbt_fills
+roivecbt_fills.restype = c_void_p
+roivecbt_fills.argtypes = [c_void_p, c_uint64, POINTER(c_uint64)]
+
 roivecbt_num_assets = lib.roivecbt_num_assets
 roivecbt_num_assets.restype = c_uint64
 roivecbt_num_assets.argtypes = [c_void_p]
@@ -1158,6 +1187,27 @@ class ROIVectorMarketDepthBacktest:
             address_as_void_pointer(ptr),
             val_from_ptr(len_ptr),
             event_dtype
+        )
+
+    def fills(self, asset_no: uint64):
+        """
+        Args:
+            asset_no: Asset number from which the fills will be retrieved.
+
+        Returns:
+            An array of `fill_dtype` with every execution of this bot's orders that the local
+            received during the last step (the last `elapse`, `wait_next_feed`,
+            `wait_order_response`, `goto_end` or order call with `wait`), each exactly once, in the
+            order received. Each partial execution is its own record, with its own `qty` and
+            `leaves_qty`. The buffer is cleared at the start of every step.
+        """
+        length = uint64(0)
+        len_ptr = ptr_from_val(length)
+        ptr = roivecbt_fills(self.ptr, asset_no, len_ptr)
+        return numba.carray(
+            address_as_void_pointer(ptr),
+            val_from_ptr(len_ptr),
+            fill_dtype
         )
 
     def clear_last_trades(self, asset_no: uint64) -> None:

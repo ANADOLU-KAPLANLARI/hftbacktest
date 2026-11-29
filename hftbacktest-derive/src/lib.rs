@@ -232,6 +232,22 @@ pub fn build_asset(input: TokenStream) -> TokenStream {
                             (Ident::new("Local", Span::call_site()), em_ident.clone())
                         };
 
+                        let exch_construct = if !l3 && em_ident.to_string() == "TradeCappedPartialFillExchange" {
+                            quote! { PartialFillExchange::new_trade_capped }
+                        } else {
+                            quote! { #exch_ident::new }
+                        };
+                        let exch_ident = if !l3 && em_ident.to_string() == "TradeCappedPartialFillExchange" {
+                            Ident::new("PartialFillExchange", Span::call_site())
+                        } else {
+                            exch_ident
+                        };
+                        let set_cancel_before_ack = if l3 {
+                            quote! {}
+                        } else {
+                            quote! { local.set_cancel_before_ack(#asset.cancel_before_ack); }
+                        };
+
                         let depth_construct = match marketdepth.to_string().as_str() {
                             "HashMapMarketDepth" => {
                                 quote! {
@@ -292,12 +308,14 @@ pub fn build_asset(input: TokenStream) -> TokenStream {
                                 None => {}
                             }
 
-                            let local: Box<dyn LocalProcessor<#marketdepth>> = Box::new(#local_ident::new(
+                            let mut local = #local_ident::new(
                                 market_depth,
                                 State::new(asset_type.clone(), fee_model.clone()),
                                 #asset.last_trades_cap,
                                 order_l2e,
-                            ));
+                            );
+                            #set_cancel_before_ack
+                            let local: Box<dyn LocalProcessor<#marketdepth>> = Box::new(local);
 
                             let mut market_depth = #depth_construct;
                             match #asset.initial_snapshot.as_ref() {
@@ -313,7 +331,7 @@ pub fn build_asset(input: TokenStream) -> TokenStream {
 
                             let queue_model = #qm_construct;
 
-                            let exch: Box<dyn Processor> = Box::new(#exch_ident::new(
+                            let exch: Box<dyn Processor> = Box::new(#exch_construct(
                                 market_depth,
                                 State::new(asset_type, fee_model.clone()),
                                 queue_model,

@@ -34,6 +34,8 @@ from .recorder import Recorder
 from .types import (
     ALL_ASSETS,
     EVENT_ARRAY,
+    FILL_ARRAY,
+    fill_dtype,
     DEPTH_EVENT,
     TRADE_EVENT,
     DEPTH_CLEAR_EVENT,

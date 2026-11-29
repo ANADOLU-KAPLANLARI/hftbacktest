@@ -730,6 +730,7 @@ pub enum LiveRequest {
 ///
 /// See [`Bot::fills`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct Fill {
     /// The order ID.
     pub order_id: OrderId,
