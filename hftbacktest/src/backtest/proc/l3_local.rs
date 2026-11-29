@@ -12,6 +12,7 @@ use crate::{
     depth::L3MarketDepth,
     types::{
         Event,
+        Fill,
         LOCAL_ASK_ADD_ORDER_EVENT,
         LOCAL_ASK_DEPTH_CLEAR_EVENT,
         LOCAL_BID_ADD_ORDER_EVENT,
@@ -46,6 +47,7 @@ where
     trades: Vec<Event>,
     last_feed_latency: Option<(i64, i64)>,
     last_order_latency: Option<(i64, i64, i64)>,
+    fills: Vec<Fill>,
 }
 
 impl<AT, LM, MD, FM> L3Local<AT, LM, MD, FM>
@@ -70,6 +72,7 @@ where
             trades: Vec::with_capacity(trade_len),
             last_feed_latency: None,
             last_order_latency: None,
+            fills: Vec::new(),
         }
     }
 }
@@ -204,6 +207,14 @@ where
         self.trades.clear();
     }
 
+    fn fills(&self) -> &[Fill] {
+        self.fills.as_slice()
+    }
+
+    fn clear_fills(&mut self) {
+        self.fills.clear();
+    }
+
     fn feed_latency(&self) -> Option<(i64, i64)> {
         self.last_feed_latency
     }
@@ -281,6 +292,16 @@ where
             // Processes receiving order response.
             if order.status == Status::Filled {
                 self.state.apply_fill(&order);
+                self.fills.push(Fill {
+                    order_id: order.order_id,
+                    side: order.side,
+                    price: order.exec_price(),
+                    qty: order.exec_qty,
+                    leaves_qty: order.leaves_qty,
+                    maker: order.maker,
+                    exch_ts: order.exch_timestamp,
+                    local_ts: timestamp,
+                });
             }
             // Applies the received order response to the local orders.
             match self.orders.entry(order.order_id) {

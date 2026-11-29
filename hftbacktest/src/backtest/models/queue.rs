@@ -216,6 +216,73 @@ where
     }
 }
 
+/// Provides a pro-rata queue position model for aggregated (level-2) books.
+///
+/// * A trade at the order's price advances the queue position by the traded quantity.
+/// * When the quantity at the order's price decreases, the part of the decrease explained by trades
+///   already counted is not counted again; the rest is treated as cancels, which are spread pro rata
+///   over the level: the queue ahead shrinks by `front * cancels / (prev_qty - traded)`.
+/// * An increase of the quantity is placed behind the order and does not change the queue ahead.
+///
+/// Traded quantity not yet matched by a level decrease is carried to the next decrease.
+pub struct ProRataQueueModel<MD>(PhantomData<MD>);
+
+impl<MD> ProRataQueueModel<MD> {
+    /// Constructs an instance of `ProRataQueueModel`.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<MD> QueueModel<MD> for ProRataQueueModel<MD>
+where
+    MD: MarketDepth,
+{
+    fn new_order(&self, order: &mut Order, depth: &MD) {
+        let mut q = QueuePos::default();
+        if order.side == Side::Buy {
+            q.front_q_qty = depth.bid_qty_at_tick(order.price_tick);
+        } else {
+            q.front_q_qty = depth.ask_qty_at_tick(order.price_tick);
+        }
+        order.q = Box::new(q);
+    }
+
+    fn trade(&self, order: &mut Order, qty: f64, _depth: &MD) {
+        let q = order.q.as_any_mut().downcast_mut::<QueuePos>().unwrap();
+        q.front_q_qty -= qty;
+        q.cum_trade_qty += qty;
+    }
+
+    fn depth(&self, order: &mut Order, prev_qty: f64, new_qty: f64, _depth: &MD) {
+        let q = order.q.as_any_mut().downcast_mut::<QueuePos>().unwrap();
+        let drop = prev_qty - new_qty;
+        if drop <= 0.0 {
+            return;
+        }
+        // The part of the decrease explained by trades already advanced the queue in `trade`.
+        let traded = drop.min(q.cum_trade_qty);
+        q.cum_trade_qty -= traded;
+        let cancels = drop - traded;
+        if cancels > 0.0 {
+            let base = (prev_qty - traded).max(1e-12);
+            q.front_q_qty *= (1.0 - cancels / base).max(0.0);
+        }
+    }
+
+    fn is_filled(&self, order: &mut Order, depth: &MD) -> f64 {
+        let q = order.q.as_any_mut().downcast_mut::<QueuePos>().unwrap();
+        let exec = (-q.front_q_qty / depth.lot_size()).round() as i64;
+        if exec > 0 {
+            q.front_q_qty = 0.0;
+            (exec as f64) * depth.lot_size()
+        } else {
+            0.0
+        }
+    }
+}
+
 /// This probability model uses a power function `f(x) = x ** n` to adjust the probability which is
 /// calculated as `f(back) / (f(back) + f(front))`.
 pub struct PowerProbQueueFunc {
@@ -1362,5 +1429,65 @@ mod l3_tests {
                 &qm, 1
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod prorata_tests {
+    use super::{ProRataQueueModel, QueueModel, QueuePos, RiskAdverseQueueModel};
+    use crate::{
+        depth::{HashMapMarketDepth, L2MarketDepth},
+        types::{OrdType, Order, Side, TimeInForce},
+    };
+
+    fn front(order: &Order) -> f64 {
+        order.q.as_any().downcast_ref::<QueuePos>().unwrap().front_q_qty
+    }
+
+    fn setup() -> (HashMapMarketDepth, Order) {
+        let mut depth = HashMapMarketDepth::new(1.0, 1.0);
+        depth.update_bid_depth(100.0, 4.0, 0);
+        let order = Order::new(1, 100, 1.0, 1.0, Side::Buy, OrdType::Limit, TimeInForce::GTC);
+        (depth, order)
+    }
+
+    /// Queue 4 ahead, 6 join behind, 2 trade, then the level drops 10 -> 5: 2 of the drop are the
+    /// trade (not counted again), 3 are cancels spread pro rata over the 8 left: 2 * (1 - 3/8).
+    #[test]
+    fn cancels_advance_the_queue_pro_rata_without_double_counting_trades() {
+        let (depth, mut order) = setup();
+        let qm = ProRataQueueModel::<HashMapMarketDepth>::new();
+        qm.new_order(&mut order, &depth);
+        assert_eq!(front(&order), 4.0);
+        qm.depth(&mut order, 4.0, 10.0, &depth);
+        assert_eq!(front(&order), 4.0);
+        qm.trade(&mut order, 2.0, &depth);
+        assert_eq!(front(&order), 2.0);
+        qm.depth(&mut order, 10.0, 5.0, &depth);
+        assert!((front(&order) - 1.25).abs() < 1e-12);
+        assert_eq!(qm.is_filled(&mut order, &depth), 0.0);
+
+        // The risk-averse model only caps by the level size: min(2, 5) = 2.
+        let ra = RiskAdverseQueueModel::<HashMapMarketDepth>::new();
+        let (depth, mut order) = setup();
+        ra.new_order(&mut order, &depth);
+        ra.depth(&mut order, 4.0, 10.0, &depth);
+        ra.trade(&mut order, 2.0, &depth);
+        ra.depth(&mut order, 10.0, 5.0, &depth);
+        assert_eq!(*order.q.as_any().downcast_ref::<f64>().unwrap(), 2.0);
+    }
+
+    /// Traded quantity larger than the next decrease is carried to the following decrease.
+    #[test]
+    fn unmatched_traded_quantity_carries_over() {
+        let (depth, mut order) = setup();
+        let qm = ProRataQueueModel::<HashMapMarketDepth>::new();
+        qm.new_order(&mut order, &depth);
+        qm.depth(&mut order, 4.0, 10.0, &depth);
+        qm.trade(&mut order, 3.0, &depth); // front 1
+        qm.depth(&mut order, 10.0, 8.0, &depth); // all 2 explained by the trade
+        assert_eq!(front(&order), 1.0);
+        qm.depth(&mut order, 8.0, 3.0, &depth); // 1 more traded, 4 cancels over 7
+        assert!((front(&order) - 3.0 / 7.0).abs() < 1e-12);
     }
 }

@@ -5,7 +5,7 @@ use std::{collections::HashMap, mem};
 use hftbacktest::{
     backtest::{Backtest, BacktestError},
     depth::{HashMapMarketDepth, ROIVectorMarketDepth},
-    prelude::{Bot, ElapseResult, Event, Order, StateValues},
+    prelude::{Bot, ElapseResult, Event, Fill, Order, StateValues},
     types::{OrdType, TimeInForce},
 };
 
@@ -544,4 +544,32 @@ pub extern "C" fn roivecbt_order_latency(
             true
         },
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hashmapbt_fills(
+    hbt_ptr: *const HashMapMarketDepthBacktest,
+    asset_no: usize,
+    len_ptr: *mut usize,
+) -> *const Fill {
+    let hbt = unsafe { &*hbt_ptr };
+    let fills = hbt.fills(asset_no);
+    unsafe {
+        *len_ptr = fills.len();
+    }
+    fills.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roivecbt_fills(
+    hbt_ptr: *const ROIVectorMarketDepthBacktest,
+    asset_no: usize,
+    len_ptr: *mut usize,
+) -> *const Fill {
+    let hbt = unsafe { &*hbt_ptr };
+    let fills = hbt.fills(asset_no);
+    unsafe {
+        *len_ptr = fills.len();
+    }
+    fills.as_ptr()
 }

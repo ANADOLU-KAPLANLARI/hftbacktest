@@ -36,7 +36,7 @@ use crate::{
         UNTIL_END_OF_DATA,
         WaitOrderResponse,
     },
-    types::{BuildError, ElapseResult, Event},
+    types::{BuildError, ElapseResult, Event, Fill},
 };
 
 /// Provides asset types.
@@ -58,6 +58,8 @@ pub mod recorder;
 
 pub mod data;
 mod evs;
+#[cfg(test)]
+mod fork_tests;
 
 /// Errors that can occur during backtesting.
 #[derive(Error, Debug)]
@@ -128,6 +130,11 @@ pub enum ExchangeKind {
     NoPartialFillExchange,
     /// Uses [PartialFillExchange](`PartialFillExchange`).
     PartialFillExchange,
+    /// Uses [PartialFillExchange](`PartialFillExchange`) in trade-capped mode
+    /// ([`PartialFillExchange::new_trade_capped`]): book crossing alone never fills a resting
+    /// order; fills come only from trades at or through the order price after the queue ahead,
+    /// capped by the traded quantity. Level-2 only.
+    TradeCappedPartialFillExchange,
 }
 
 /// A level-2 asset builder.
@@ -140,6 +147,7 @@ pub struct L2AssetBuilder<LM, AT, QM, MD, FM> {
     fee_model: Option<FM>,
     exch_kind: ExchangeKind,
     last_trades_cap: usize,
+    cancel_before_ack: bool,
     queue_model: Option<QM>,
     depth_builder: Option<Box<dyn Fn() -> MD>>,
 }
@@ -163,6 +171,7 @@ where
             fee_model: None,
             exch_kind: ExchangeKind::NoPartialFillExchange,
             last_trades_cap: 0,
+            cancel_before_ack: false,
             queue_model: None,
             depth_builder: None,
         }
@@ -231,6 +240,16 @@ where
         }
     }
 
+    /// Allows canceling an order whose new-order request is not yet acknowledged; see
+    /// [`Local::set_cancel_before_ack`]. The default value is `false` (upstream behaviour: the
+    /// cancel is refused with [`BacktestError::OrderRequestInProcess`]).
+    pub fn cancel_before_ack(self, cancel_before_ack: bool) -> Self {
+        Self {
+            cancel_before_ack,
+            ..self
+        }
+    }
+
     /// Sets a queue model.
     pub fn queue_model(self, queue_model: QM) -> Self {
         Self {
@@ -286,12 +305,13 @@ where
 
         let (order_e2l, order_l2e) = order_bus(order_latency);
 
-        let local = Local::new(
+        let mut local = Local::new(
             create_depth(),
             State::new(asset_type, fee_model),
             self.last_trades_cap,
             order_l2e,
         );
+        local.set_cancel_before_ack(self.cancel_before_ack);
 
         let queue_model = self
             .queue_model
@@ -322,6 +342,20 @@ where
             }
             ExchangeKind::PartialFillExchange => {
                 let exch = PartialFillExchange::new(
+                    create_depth(),
+                    State::new(asset_type, fee_model),
+                    queue_model,
+                    order_e2l,
+                );
+
+                Ok(Asset {
+                    local: Box::new(local),
+                    exch: Box::new(exch),
+                    reader,
+                })
+            }
+            ExchangeKind::TradeCappedPartialFillExchange => {
+                let exch = PartialFillExchange::new_trade_capped(
                     create_depth(),
                     State::new(asset_type, fee_model),
                     queue_model,
@@ -542,7 +576,7 @@ where
                     reader,
                 })
             }
-            ExchangeKind::PartialFillExchange => {
+            ExchangeKind::PartialFillExchange | ExchangeKind::TradeCappedPartialFillExchange => {
                 unimplemented!();
             }
         }
@@ -569,7 +603,10 @@ pub struct BacktestBuilder<MD> {
     exch: Vec<BacktestProcessorState<Box<dyn Processor>>>,
 }
 
-impl<MD> BacktestBuilder<MD> {
+impl<MD> BacktestBuilder<MD>
+where
+    MD: MarketDepth,
+{
     /// Adds [`Asset`], which will undergo simulation within the backtester.
     pub fn add_asset(self, asset: Asset<dyn LocalProcessor<MD>, dyn Processor, Event>) -> Self {
         let mut self_ = Self { ..self };
@@ -589,12 +626,19 @@ impl<MD> BacktestBuilder<MD> {
         if self.local.len() != num_assets || self.exch.len() != num_assets {
             panic!();
         }
-        Ok(Backtest {
+        let mut backtest = Backtest {
             cur_ts: i64::MAX,
+            started: false,
             evs: EventSet::new(num_assets),
             local: self.local,
             exch: self.exch,
-        })
+        };
+        // Initializes the clock from the first event, so that the current timestamp is valid
+        // before the first elapse and orders can be submitted right away.
+        backtest
+            .start()
+            .map_err(|err| BuildError::Error(err.into()))?;
+        Ok(backtest)
     }
 }
 
@@ -603,6 +647,7 @@ impl<MD> BacktestBuilder<MD> {
 /// result in slightly slower performance compared to [`Backtest`].
 pub struct Backtest<MD> {
     cur_ts: i64,
+    started: bool,
     evs: EventSet,
     local: Vec<BacktestProcessorState<Box<dyn LocalProcessor<MD>>>>,
     exch: Vec<BacktestProcessorState<Box<dyn Processor>>>,
@@ -707,8 +752,23 @@ where
             local,
             exch,
             cur_ts: i64::MAX,
+            started: false,
             evs: EventSet::new(num_assets),
         }
+    }
+
+    /// Initializes the event set and sets the clock to the timestamp of the first event, once.
+    /// Until then the clock holds the `i64::MAX` sentinel. Returns `false` if there is no data.
+    fn start(&mut self) -> Result<bool, BacktestError> {
+        if !self.started {
+            self.initialize_evs()?;
+            self.started = true;
+            match self.evs.next() {
+                Some(ev) => self.cur_ts = ev.timestamp,
+                None => return Ok(false),
+            }
+        }
+        Ok(self.cur_ts != i64::MAX)
     }
 
     fn initialize_evs(&mut self) -> Result<(), BacktestError> {
@@ -738,16 +798,8 @@ where
     }
 
     pub fn goto_end(&mut self) -> Result<ElapseResult, BacktestError> {
-        if self.cur_ts == i64::MAX {
-            self.initialize_evs()?;
-            match self.evs.next() {
-                Some(ev) => {
-                    self.cur_ts = ev.timestamp;
-                }
-                None => {
-                    return Ok(ElapseResult::EndOfData);
-                }
-            }
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
         }
         self.goto::<false>(UNTIL_END_OF_DATA, WaitOrderResponse::None)
     }
@@ -759,6 +811,10 @@ where
     ) -> Result<ElapseResult, BacktestError> {
         let mut result = ElapseResult::Ok;
         let mut timestamp = timestamp;
+        // A step's fills are observable until the next step starts.
+        for local in self.local.iter_mut() {
+            local.clear_fills();
+        }
         for (asset_no, local) in self.local.iter().enumerate() {
             self.evs
                 .update_exch_order(asset_no, local.earliest_send_order_timestamp());
@@ -913,6 +969,11 @@ where
     }
 
     #[inline]
+    fn fills(&self, asset_no: usize) -> &[Fill] {
+        self.local.get(asset_no).unwrap().fills()
+    }
+
+    #[inline]
     fn orders(&self, asset_no: usize) -> &HashMap<u64, Order> {
         self.local.get(asset_no).unwrap().orders()
     }
@@ -928,6 +989,7 @@ where
         order_type: OrdType,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.submit_order(
             order_id,
@@ -959,6 +1021,7 @@ where
         order_type: OrdType,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.submit_order(
             order_id,
@@ -985,6 +1048,7 @@ where
         order: OrderRequest,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.submit_order(
             order.order_id,
@@ -1017,6 +1081,7 @@ where
         qty: f64,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.modify(order_id, price, qty, self.cur_ts)?;
 
@@ -1036,6 +1101,7 @@ where
         order_id: OrderId,
         wait: bool,
     ) -> Result<ElapseResult, Self::Error> {
+        self.start()?;
         let local = self.local.get_mut(asset_no).unwrap();
         local.cancel(order_id, self.cur_ts)?;
 
@@ -1072,8 +1138,11 @@ where
         order_id: OrderId,
         timeout: i64,
     ) -> Result<ElapseResult, BacktestError> {
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
+        }
         self.goto::<false>(
-            self.cur_ts + timeout,
+            self.cur_ts.saturating_add(timeout),
             WaitOrderResponse::Specified { asset_no, order_id },
         )
     }
@@ -1084,16 +1153,8 @@ where
         include_order_resp: bool,
         timeout: i64,
     ) -> Result<ElapseResult, Self::Error> {
-        if self.cur_ts == i64::MAX {
-            self.initialize_evs()?;
-            match self.evs.next() {
-                Some(ev) => {
-                    self.cur_ts = ev.timestamp;
-                }
-                None => {
-                    return Ok(ElapseResult::EndOfData);
-                }
-            }
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
         }
         if include_order_resp {
             self.goto::<true>(self.cur_ts + timeout, WaitOrderResponse::Any)
@@ -1104,16 +1165,8 @@ where
 
     #[inline]
     fn elapse(&mut self, duration: i64) -> Result<ElapseResult, Self::Error> {
-        if self.cur_ts == i64::MAX {
-            self.initialize_evs()?;
-            match self.evs.next() {
-                Some(ev) => {
-                    self.cur_ts = ev.timestamp;
-                }
-                None => {
-                    return Ok(ElapseResult::EndOfData);
-                }
-            }
+        if !self.start()? {
+            return Ok(ElapseResult::EndOfData);
         }
         self.goto::<false>(self.cur_ts + duration, WaitOrderResponse::None)
     }
@@ -1145,17 +1198,13 @@ mod test {
 
     use crate::{
         backtest::{
-            Backtest,
-            DataSource,
+            Backtest, DataSource,
             ExchangeKind::NoPartialFillExchange,
             L2AssetBuilder,
             assettype::LinearAsset,
             data::Data,
             models::{
-                CommonFees,
-                ConstantLatency,
-                PowerProbQueueFunc3,
-                ProbQueueModel,
+                CommonFees, ConstantLatency, PowerProbQueueFunc3, ProbQueueModel,
                 TradingValueFeeModel,
             },
         },

@@ -24,6 +24,7 @@ use hftbacktest::{
             PowerProbQueueFunc,
             PowerProbQueueFunc2,
             PowerProbQueueFunc3,
+            ProRataQueueModel,
             ProbQueueModel,
             RiskAdverseQueueModel,
             TradingQtyFeeModel,
@@ -88,6 +89,7 @@ pub enum QueueModel {
     LogProbQueueModel2 {},
     PowerProbQueueModel2 { n: f64 },
     PowerProbQueueModel3 { n: f64 },
+    ProRataQueueModel {},
     L3FIFOQueueModel {},
 }
 
@@ -95,6 +97,7 @@ pub enum QueueModel {
 pub enum ExchangeKind {
     NoPartialFillExchange {},
     PartialFillExchange {},
+    TradeCappedPartialFillExchange {},
 }
 
 #[derive(Clone)]
@@ -112,6 +115,7 @@ pub struct BacktestAsset {
     latency_model: LatencyModel,
     queue_model: QueueModel,
     exch_kind: ExchangeKind,
+    cancel_before_ack: bool,
     tick_size: f64,
     lot_size: f64,
     last_trades_cap: usize,
@@ -143,6 +147,7 @@ impl BacktestAsset {
             tick_size: 0.0,
             lot_size: 0.0,
             exch_kind: ExchangeKind::NoPartialFillExchange {},
+            cancel_before_ack: false,
             last_trades_cap: 0,
             roi_lb: 0.0,
             roi_ub: 0.0,
@@ -438,6 +443,29 @@ impl BacktestAsset {
         slf
     }
 
+    /// Uses `PartialFillExchange` in trade-capped mode: book crossing alone never fills a resting
+    /// order; fills come only from trades at or through the order price, after the queue ahead,
+    /// capped by the traded quantity. Level-2 only (not with the L3 queue model).
+    pub fn trade_capped_partial_fill_exchange(mut slf: PyRefMut<Self>) -> PyRefMut<Self> {
+        slf.exch_kind = ExchangeKind::TradeCappedPartialFillExchange {};
+        slf
+    }
+
+    /// Allows canceling an order whose new-order request is not yet acknowledged. The cancel is
+    /// sent at once and reaches the exchange after the new order when both have the same entry
+    /// latency. Off by default (the cancel is refused with error 11).
+    pub fn cancel_before_ack(mut slf: PyRefMut<Self>, cancel_before_ack: bool) -> PyRefMut<Self> {
+        slf.cancel_before_ack = cancel_before_ack;
+        slf
+    }
+
+    /// Uses the `ProRataQueueModel`: cancels at the order's level shrink the queue ahead pro rata,
+    /// trades advance it by the traded quantity (not counted twice when the level then drops).
+    pub fn pro_rata_queue_model(mut slf: PyRefMut<Self>) -> PyRefMut<Self> {
+        slf.queue_model = QueueModel::ProRataQueueModel {};
+        slf
+    }
+
     /// Uses the `PartiallFillExchange <https://docs.rs/hftbacktest/latest/hftbacktest/backtest/proc/struct.PartialFillExchange.html>`_
     /// for the exchange model.
     pub fn partial_fill_exchange(mut slf: PyRefMut<Self>) -> PyRefMut<Self> {
@@ -517,11 +545,19 @@ pub fn build_hashmap_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<
     let mut exch = Vec::new();
     let mut readers = Vec::new();
     for asset in assets {
-        if let (QueueModel::L3FIFOQueueModel {}, ExchangeKind::PartialFillExchange {}) =
-            (&asset.queue_model, &asset.exch_kind)
+        if let (
+            QueueModel::L3FIFOQueueModel {},
+            ExchangeKind::PartialFillExchange {} | ExchangeKind::TradeCappedPartialFillExchange {},
+        ) = (&asset.queue_model, &asset.exch_kind)
         {
             return PyResult::Err(PyErr::new::<PyValueError, _>(
                 "L3PartialFillExchange is unsupported.",
+            ));
+        }
+
+        if asset.cancel_before_ack && matches!(asset.queue_model, QueueModel::L3FIFOQueueModel {}) {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "cancel_before_ack is unsupported with the L3 queue model.",
             ));
         }
 
@@ -549,9 +585,14 @@ pub fn build_hashmap_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<
                 PowerProbQueueModel { n },
                 PowerProbQueueModel2 { n },
                 PowerProbQueueModel3 { n },
+                ProRataQueueModel {},
                 L3FIFOQueueModel {}
             ],
-            [NoPartialFillExchange {}, PartialFillExchange {}],
+            [
+                NoPartialFillExchange {},
+                PartialFillExchange {},
+                TradeCappedPartialFillExchange {}
+            ],
             [
                 TradingValueFeeModel { fees },
                 TradingQtyFeeModel { fees },
@@ -574,11 +615,19 @@ pub fn build_roivec_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<u
     let mut readers = Vec::new();
 
     for asset in assets {
-        if let (QueueModel::L3FIFOQueueModel {}, ExchangeKind::PartialFillExchange {}) =
-            (&asset.queue_model, &asset.exch_kind)
+        if let (
+            QueueModel::L3FIFOQueueModel {},
+            ExchangeKind::PartialFillExchange {} | ExchangeKind::TradeCappedPartialFillExchange {},
+        ) = (&asset.queue_model, &asset.exch_kind)
         {
             return PyResult::Err(PyErr::new::<PyValueError, _>(
                 "L3PartialFillExchange is unsupported.",
+            ));
+        }
+
+        if asset.cancel_before_ack && matches!(asset.queue_model, QueueModel::L3FIFOQueueModel {}) {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "cancel_before_ack is unsupported with the L3 queue model.",
             ));
         }
 
@@ -606,9 +655,14 @@ pub fn build_roivec_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<u
                 PowerProbQueueModel { n },
                 PowerProbQueueModel2 { n },
                 PowerProbQueueModel3 { n },
+                ProRataQueueModel {},
                 L3FIFOQueueModel {}
             ],
-            [NoPartialFillExchange {}, PartialFillExchange {}],
+            [
+                NoPartialFillExchange {},
+                PartialFillExchange {},
+                TradeCappedPartialFillExchange {}
+            ],
             [
                 TradingValueFeeModel { fees },
                 TradingQtyFeeModel { fees },

@@ -24,6 +24,7 @@ pub use queue::{
     PowerProbQueueFunc,
     PowerProbQueueFunc2,
     PowerProbQueueFunc3,
+    ProRataQueueModel,
     ProbQueueModel,
     Probability,
     QueueModel,

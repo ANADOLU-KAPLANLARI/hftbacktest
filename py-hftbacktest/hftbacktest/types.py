@@ -87,6 +87,23 @@ event_dtype = np.dtype(
 
 EVENT_ARRAY = np.ndarray[Any, event_dtype]
 
+fill_dtype = np.dtype(
+    [
+        ('order_id', 'u8'),
+        ('side', 'i1'),
+        ('price', 'f8'),
+        ('qty', 'f8'),
+        ('leaves_qty', 'f8'),
+        ('maker', 'bool'),
+        ('exch_ts', 'i8'),
+        ('local_ts', 'i8')
+    ],
+    align=True
+)
+"""One execution of an order as received by the local; see :func:`fills`."""
+
+FILL_ARRAY = np.ndarray[Any, fill_dtype]
+
 order_dtype = np.dtype(
     [
         ('qty', 'f8'),
